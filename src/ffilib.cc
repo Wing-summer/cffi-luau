@@ -2,6 +2,8 @@
 #include <cstring>
 #include <cstdint>
 #include <cerrno>
+#include <cmath>
+#include <limits>
 
 #include "platform.hh"
 #include "parser.hh"
@@ -1239,11 +1241,28 @@ struct ffi_module {
         return 1;
     }
 
+    static int push_size(lua_State *L, std::size_t size) {
+        constexpr auto max_exact =
+            (std::uint64_t{1} << std::numeric_limits<lua_Number>::digits) - 1;
+        if (size > max_exact) {
+            luaL_error(L, "size cannot be represented exactly as a Luau number");
+        }
+        lua_pushnumber(L, lua_Number(size));
+        return 1;
+    }
+
+    static int push_array_size(lua_State *L, std::size_t base,
+                               std::size_t element, std::size_t count) {
+        if (element && count > (std::numeric_limits<std::size_t>::max() - base) / element) {
+            luaL_error(L, "size exceeds the native size_t range");
+        }
+        return push_size(L, base + element * count);
+    }
+
     // @luau instance (ct: CTypeSpec, nelem: number?) -> number?
     static int sizeof_f(lua_State *L) {
         if (ffi::iscdata(L, 1)) {
-            lua_pushinteger(L, ffi::cdata_value_size(L, 1));
-            return 1;
+            return push_size(L, ffi::cdata_value_size(L, 1));
         }
         auto get_vlasz = [L](std::size_t &sz, bool vla) -> bool {
             if (lua_isinteger(L, 2)) {
@@ -1254,7 +1273,8 @@ struct ffi_module {
                 sz = std::size_t(isz);
             } else if (lua_isnumber(L, 2)) {
                 auto isz = lua_tonumber(L, 2);
-                if (isz < 0) {
+                if (!std::isfinite(isz) || isz < 0 ||
+                    isz >= std::ldexp(lua_Number(1), std::numeric_limits<std::size_t>::digits)) {
                     return false;
                 }
                 sz = std::size_t(isz);
@@ -1267,7 +1287,8 @@ struct ffi_module {
                     sz = ffi::check_arith<std::size_t>(L, 2);
                 } else {
                     auto isz = ffi::check_arith<long long>(L, 2);
-                    if (isz < 0) {
+                    if (isz < 0 || static_cast<unsigned long long>(isz) >
+                                    std::numeric_limits<std::size_t>::max()) {
                         return false;
                     }
                     sz = std::size_t(isz);
@@ -1286,8 +1307,7 @@ struct ffi_module {
             if (!get_vlasz(sz, true)) {
                 return 0;
             }
-            lua_pushinteger(L, ct.ptr_base().alloc_size() * sz);
-            return 1;
+            return push_array_size(L, 0, ct.ptr_base().alloc_size(), sz);
         } else if (ct.flex()) {
             return 0;
         } else if (ct.type() == ast::C_BUILTIN_RECORD) {
@@ -1297,12 +1317,10 @@ struct ffi_module {
                 if (!get_vlasz(sz, lf->vla())) {
                     return 0;
                 }
-                lua_pushinteger(L, ct.alloc_size() + lf->ptr_base().alloc_size() * sz);
-                return 1;
+                return push_array_size(L, ct.alloc_size(), lf->ptr_base().alloc_size(), sz);
             }
         }
-        lua_pushinteger(L, ct.alloc_size());
-        return 1;
+        return push_size(L, ct.alloc_size());
     }
 
     // @luau instance (ct: CTypeSpec) -> number
